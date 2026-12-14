@@ -5,8 +5,8 @@ breaking the labor market?
 Pulls CPIAUCSL (CPI), FEDFUNDS (fed funds rate), and UNRATE (unemployment
 rate) directly from FRED's public CSV endpoint (with a local-cache
 fallback if the request fails), cleans and merges them, computes
-year-over-year CPI inflation, and saves the merged dataset for
-downstream use (summary stats, charting).
+year-over-year CPI inflation, saves the merged dataset, prints a
+summary table, and saves a two-panel chart.
 """
 
 import io
@@ -14,6 +14,8 @@ import os
 import time
 import requests
 import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 
 DATA_DIR = "data"
 OUTPUT_DIR = "output"
@@ -107,7 +109,85 @@ def save_dataset(data: pd.DataFrame) -> str:
     return out_path
 
 
+def summary_table(data: pd.DataFrame) -> pd.DataFrame:
+    """Min, max, mean, and the date of the max, for each series."""
+    rows = {}
+    for col in ["inflation_yoy", "FEDFUNDS", "UNRATE"]:
+        series = data[col].dropna()
+        rows[col] = {
+            "min": round(series.min(), 2),
+            "max": round(series.max(), 2),
+            "mean": round(series.mean(), 2),
+            "date_of_max": series.idxmax().strftime("%Y-%m"),
+        }
+    table = pd.DataFrame(rows).T
+    print("\nSummary table:")
+    print(table)
+    table.to_csv(f"{OUTPUT_DIR}/summary.csv")
+    return table
+
+
+def make_chart(data: pd.DataFrame, summary: pd.DataFrame, out_path: str) -> None:
+    """Two stacked panels sharing one x-axis: inflation + fed funds on top,
+    unemployment on the bottom."""
+    fig, (ax_top, ax_bottom) = plt.subplots(
+        2, 1, figsize=(10, 7), sharex=True,
+        gridspec_kw={"height_ratios": [2, 1]},
+    )
+
+    ax_top.plot(data.index, data["inflation_yoy"], label="CPI inflation (YoY, %)",
+                color="#c0392b", linewidth=1.8)
+    ax_top.plot(data.index, data["FEDFUNDS"], label="Federal funds rate (%)",
+                color="#2980b9", linewidth=1.8)
+    ax_top.set_ylabel("Percent")
+    ax_top.legend(loc="upper left")
+    ax_top.set_title(
+        "Inflation peaked before the Fed finished hiking, and unemployment "
+        "never broke"
+    )
+
+    peak_date = summary.loc["inflation_yoy", "date_of_max"]
+    peak_val = summary.loc["inflation_yoy", "max"]
+    ax_top.annotate(
+        f"Inflation peak\n{peak_date} ({peak_val}%)",
+        xy=(pd.Timestamp(peak_date), peak_val),
+        xytext=(20, 20), textcoords="offset points",
+        arrowprops={"arrowstyle": "->"},
+    )
+
+    first_hike = data.loc[data["FEDFUNDS"] > data["FEDFUNDS"].shift(1) + 0.2].index
+    first_hike = first_hike[first_hike >= "2022-01-01"]
+    if len(first_hike):
+        hike_date = first_hike[0]
+        hike_val = data.loc[hike_date, "FEDFUNDS"]
+        ax_top.annotate(
+            f"First major hike\n{hike_date.strftime('%Y-%m')}",
+            xy=(hike_date, hike_val),
+            xytext=(20, -40), textcoords="offset points",
+            arrowprops={"arrowstyle": "->"},
+        )
+
+    ax_bottom.plot(data.index, data["UNRATE"], color="#27ae60", linewidth=1.8)
+    ax_bottom.set_ylabel("Percent")
+    ax_bottom.set_xlabel("Date")
+    ax_bottom.set_title("Unemployment rate")
+
+    ax_bottom.xaxis.set_major_locator(mdates.YearLocator())
+    ax_bottom.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+
+    fig.text(
+        0.01, 0.01,
+        "Source: FRED series CPIAUCSL, FEDFUNDS, UNRATE, accessed Dec 2026.",
+        fontsize=8, color="gray",
+    )
+
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    fig.savefig(out_path, dpi=200)
+    print(f"\nChart saved to {out_path}")
+
+
 if __name__ == "__main__":
     dataset = build_dataset()
     save_dataset(dataset)
-    print(dataset.tail())
+    stats = summary_table(dataset)
+    make_chart(dataset, stats, f"{OUTPUT_DIR}/chart.png")
