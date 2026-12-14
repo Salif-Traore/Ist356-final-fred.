@@ -1,15 +1,12 @@
 """
-analysis.py -- stage 1: acquire the three FRED series over HTTP.
+analysis.py -- Did the Fed's 2022-2023 rate hikes cool inflation without
+breaking the labor market?
 
-Did the Fed's 2022-2023 rate hikes cool inflation without breaking the
-labor market? This script pulls CPIAUCSL (CPI), FEDFUNDS (fed funds
-rate), and UNRATE (unemployment rate) directly from FRED's public CSV
-endpoint, with a local-cache fallback if the request fails.
-
-v2: the first version used a 10s timeout with no retry. In practice
-FRED's CSV endpoint is sometimes slow enough to exceed that, so this
-version retries a few times with a longer timeout before falling back
-to the cache.
+Pulls CPIAUCSL (CPI), FEDFUNDS (fed funds rate), and UNRATE (unemployment
+rate) directly from FRED's public CSV endpoint (with a local-cache
+fallback if the request fails), cleans and merges them, computes
+year-over-year CPI inflation, and saves the merged dataset for
+downstream use (summary stats, charting).
 """
 
 import io
@@ -19,10 +16,12 @@ import requests
 import pandas as pd
 
 DATA_DIR = "data"
+OUTPUT_DIR = "output"
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
 SERIES_IDS = ["CPIAUCSL", "FEDFUNDS", "UNRATE"]
 MAX_ATTEMPTS = 3
 TIMEOUT_SECONDS = 30
+WINDOW_START = "2019-01-01"
 
 
 def fetch_series(series_id: str) -> pd.DataFrame:
@@ -60,8 +59,55 @@ def fetch_series(series_id: str) -> pd.DataFrame:
     ) from last_exc
 
 
+def clean_series(df: pd.DataFrame, column: str) -> pd.DataFrame:
+    """Parse the date column, coerce values to numeric, index by date.
+
+    FRED CSVs use 'observation_date' (newer exports) or 'DATE' (older)
+    for the date column, and name the value column after the series ID.
+    """
+    df = df.copy()
+    df.columns = [c.strip() for c in df.columns]
+    date_col = "observation_date" if "observation_date" in df.columns else "DATE"
+    value_col = [c for c in df.columns if c != date_col][0]
+
+    df[date_col] = pd.to_datetime(df[date_col])
+    df = df.sort_values(date_col).set_index(date_col)
+    df[column] = pd.to_numeric(df[value_col], errors="coerce")
+
+    missing = df[column].isna().sum()
+    print(f"{column}: {missing} missing value(s) out of {len(df)} rows")
+
+    return df[[column]]
+
+
+def build_dataset() -> pd.DataFrame:
+    """Fetch, clean, and merge all three series into one monthly frame."""
+    cpi = clean_series(fetch_series("CPIAUCSL"), "CPIAUCSL")
+    fedfunds = clean_series(fetch_series("FEDFUNDS"), "FEDFUNDS")
+    unrate = clean_series(fetch_series("UNRATE"), "UNRATE")
+
+    cpi["inflation_yoy"] = cpi["CPIAUCSL"].pct_change(periods=12) * 100
+
+    merged = cpi.join(fedfunds, how="inner").join(unrate, how="inner")
+    merged = merged.loc[merged.index >= WINDOW_START]
+
+    print(f"\nMerged rows: {len(merged)}")
+    print(f"Date range: {merged.index.min().strftime('%Y-%m')} to "
+          f"{merged.index.max().strftime('%Y-%m')}")
+
+    return merged
+
+
+def save_dataset(data: pd.DataFrame) -> str:
+    """Save the merged dataset to output/ for downstream use."""
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    out_path = f"{OUTPUT_DIR}/merged_data.csv"
+    data.to_csv(out_path)
+    print(f"Saved merged dataset to {out_path}")
+    return out_path
+
+
 if __name__ == "__main__":
-    for sid in SERIES_IDS:
-        data = fetch_series(sid)
-        print(data.tail(3))
-        print()
+    dataset = build_dataset()
+    save_dataset(dataset)
+    print(dataset.tail())
